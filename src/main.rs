@@ -1,7 +1,8 @@
 //! voiceapi — a single-client WebSocket service that fully owns a GSM modem and
-//! exposes a small, curated SMS API. See docs/plan for the architecture.
+//! exposes a small, curated SMS API.
 
 mod api;
+mod auth;
 mod serial;
 mod sms;
 mod store;
@@ -10,16 +11,18 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use serde_json::{json, Value};
 use tungstenite::Message;
+use tungstenite::handshake::server::{Request, Response};
 
-use api::{ApiError, RequestBody};
+use api::{Access, ApiError, RequestBody};
+use auth::{Provider, Role};
 use serial::fatal;
 use sms::ModemExecutor;
-use store::{ModemConfig, Store};
+use store::{ModemConfig, Session, Store};
 
 /// Cached service/modem status, reported by `health` without touching the modem.
 struct Status {
@@ -39,6 +42,10 @@ fn now_iso() -> String {
 
 fn main() {
     let db_path = std::env::var("VOICEAPI_DB").unwrap_or_else(|_| "./voiceapi.db".to_string());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("issue-token") {
+        std::process::exit(issue_token_cli(&db_path, &args[1..]));
+    }
     let bind_addr =
         std::env::var("VOICEAPI_TCP_ADDR").unwrap_or_else(|_| "127.0.0.1:9500".to_string());
 
@@ -79,6 +86,9 @@ fn main() {
         bringing_up.clone(),
     );
 
+    let providers = Arc::new(Provider::from_env());
+    let admin_emails = Arc::new(auth::admin_emails_from_env());
+
     // Occupancy gate: only one client may hold a connection at a time.
     let busy = Arc::new(AtomicBool::new(false));
 
@@ -89,6 +99,8 @@ fn main() {
             status: status.clone(),
             exec: exec.clone(),
             bringing_up: bringing_up.clone(),
+            providers: providers.clone(),
+            admin_emails: admin_emails.clone(),
         };
         let busy = busy.clone();
         thread::spawn(move || handle_connection(stream, ctx, busy));
@@ -102,6 +114,23 @@ struct Ctx {
     status: SharedStatus,
     exec: SharedExec,
     bringing_up: Arc<AtomicBool>,
+    providers: Arc<Vec<Provider>>,
+    admin_emails: Arc<Vec<String>>,
+}
+
+/// Per-connection state: who the client is and any sign-in in progress.
+struct Conn {
+    peer: String,
+    token_hash: Option<String>,
+    pending: Option<PendingLogin>,
+}
+
+struct PendingLogin {
+    provider: Provider,
+    device_code: String,
+    expires: Instant,
+    interval: Duration,
+    next_poll: Instant,
 }
 
 /// Open the port, unlock the SIM and put the modem into a known SMS state.
@@ -179,9 +208,30 @@ fn handle_connection(stream: TcpStream, ctx: Ctx, busy: Arc<AtomicBool>) {
         .map(|a| a.to_string())
         .unwrap_or_default();
 
-    let mut ws = match tungstenite::accept(stream) {
+    // The bearer token and the reverse proxy's client address come with the
+    // handshake.
+    let mut bearer: Option<String> = None;
+    let mut forwarded: Option<String> = None;
+    #[allow(clippy::result_large_err)] // the error type is tungstenite's
+    let read_headers = |req: &Request, resp: Response| {
+        let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+        bearer = header("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|t| t.trim().to_string());
+        forwarded = header("x-forwarded-for").map(str::to_string);
+        Ok(resp)
+    };
+    let mut ws = match tungstenite::accept_hdr(stream, read_headers) {
         Ok(w) => w,
         Err(_) => return, // not a WebSocket client / handshake failed
+    };
+    let mut conn = Conn {
+        peer: match forwarded {
+            Some(f) => format!("{f} via {peer}"),
+            None => peer,
+        },
+        token_hash: bearer.as_deref().map(auth::token_hash),
+        pending: None,
     };
 
     // Reject a second connection at the door.
@@ -198,7 +248,7 @@ fn handle_connection(stream: TcpStream, ctx: Ctx, busy: Arc<AtomicBool>) {
     loop {
         match ws.read() {
             Ok(Message::Text(t)) => {
-                let resp = process_message(t.as_str(), &peer, &ctx);
+                let resp = process_message(t.as_str(), &mut conn, &ctx);
                 if ws.send(Message::text(resp.to_string())).is_err() {
                     break;
                 }
@@ -212,8 +262,10 @@ fn handle_connection(stream: TcpStream, ctx: Ctx, busy: Arc<AtomicBool>) {
 }
 
 /// Parse, execute, persist, and produce the JSON response for one request.
-fn process_message(text: &str, peer: &str, ctx: &Ctx) -> Value {
-    let (store, status, exec) = (&ctx.store, &ctx.status, &ctx.exec);
+fn process_message(text: &str, conn: &mut Conn, ctx: &Ctx) -> Value {
+    let store = &ctx.store;
+    let peer = conn.peer.clone();
+    let peer = peer.as_str();
     let started = Instant::now();
     let ts_received = now_iso();
 
@@ -228,13 +280,45 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx) -> Value {
 
     let op_name = body.op_name();
     let audit = api::audit_params(&body, text);
+    let session = match &conn.token_hash {
+        Some(hash) => store.lock().unwrap().session(hash),
+        None => Ok(None),
+    };
+    let user_email = session.as_ref().ok().and_then(Option::as_ref).map(|s| s.user.email.clone());
     let rowid = store
         .lock()
         .unwrap()
-        .insert_request(&ts_received, peer, id, op_name, &audit)
+        .insert_request(&ts_received, peer, id, op_name, &audit, user_email.as_deref())
         .ok();
 
-    let result: Result<Value, ApiError> = match body {
+    let result = session
+        .map_err(ApiError::storage)
+        .and_then(|session| check_access(body.access(), session))
+        .and_then(|session| dispatch(body, session, conn, ctx));
+
+    finish(store, id, op_name, rowid, started, result)
+}
+
+/// Let the request through if its session is good enough for the op.
+fn check_access(access: Access, session: Option<Session>) -> Result<Option<Session>, ApiError> {
+    match (access, &session) {
+        (Access::Public, _) => Ok(session),
+        (_, None) => Err(ApiError::unauthorized()),
+        (Access::Admin, Some(s)) if s.user.role != Role::Admin => {
+            Err(ApiError::forbidden("this operation needs the admin role"))
+        }
+        _ => Ok(session),
+    }
+}
+
+fn dispatch(
+    body: RequestBody,
+    session: Option<Session>,
+    conn: &mut Conn,
+    ctx: &Ctx,
+) -> Result<Value, ApiError> {
+    let (store, status, exec) = (&ctx.store, &ctx.status, &ctx.exec);
+    match body {
         RequestBody::Health => Ok(health_value(status)),
         RequestBody::ListSms => {
             run_modem(exec, |ex| ex.list_sms().map(|m| json!({ "messages": m })))
@@ -244,6 +328,63 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx) -> Value {
         }
         RequestBody::DeleteSms { index } => {
             run_modem(exec, |ex| ex.delete_sms(index).map(|()| json!({})))
+        }
+        RequestBody::LoginStart { provider } => login_start(ctx, conn, &provider),
+        RequestBody::LoginPoll => login_poll(ctx, conn),
+        RequestBody::Whoami => {
+            let s = session.ok_or_else(ApiError::unauthorized)?;
+            Ok(json!({
+                "user": { "email": s.user.email, "role": s.user.role.as_str() },
+                "session": { "label": s.label, "expires": s.expires },
+            }))
+        }
+        RequestBody::Logout => {
+            let s = session.ok_or_else(ApiError::unauthorized)?;
+            store.lock().unwrap().delete_session(&s.token_hash).map_err(ApiError::storage)?;
+            conn.token_hash = None;
+            Ok(json!({}))
+        }
+        RequestBody::ListUsers => store
+            .lock()
+            .unwrap()
+            .list_users()
+            .map(|users| json!({ "users": users }))
+            .map_err(ApiError::storage),
+        RequestBody::AddUser { email, role } => {
+            let role = parse_role(&role)?;
+            let user = store
+                .lock()
+                .unwrap()
+                .add_user(&email, role)
+                .map_err(ApiError::bad_request)?;
+            Ok(json!({ "user": { "email": user.email, "role": role.as_str() } }))
+        }
+        RequestBody::SetRole { email, role } => {
+            let role = parse_role(&role)?;
+            let s = store.lock().unwrap();
+            if role != Role::Admin && is_last_admin(&s, &email)? {
+                return Err(ApiError::forbidden("that would leave no admin"));
+            }
+            s.set_role(&email, role).map_err(ApiError::not_found)?;
+            Ok(json!({ "user": { "email": email.to_lowercase(), "role": role.as_str() } }))
+        }
+        RequestBody::RemoveUser { email } => {
+            let me = session.ok_or_else(ApiError::unauthorized)?;
+            if me.user.email.eq_ignore_ascii_case(&email) {
+                return Err(ApiError::forbidden("you cannot remove yourself"));
+            }
+            store.lock().unwrap().remove_user(&email).map_err(ApiError::not_found)?;
+            Ok(json!({}))
+        }
+        RequestBody::IssueToken { email, label, days } => {
+            let s = store.lock().unwrap();
+            let user = s
+                .user_by_email(&email)
+                .map_err(ApiError::storage)?
+                .ok_or_else(|| ApiError::not_found(format!("{email} is not a user")))?;
+            let days = days.unwrap_or(auth::DEFAULT_TOKEN_DAYS).clamp(1, auth::MAX_TOKEN_DAYS);
+            let (token, expires) = issue_token(&s, &user, &label, i64::from(days))?;
+            Ok(json!({ "token": token, "expires": expires, "user": user.email, "label": label }))
         }
         // Pure database read: no modem executor, so it still answers while the
         // modem is not_ready — which is exactly when it is needed.
@@ -277,8 +418,18 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx) -> Value {
                 Err(ApiError::busy("bring-up already in progress"))
             }
         }
-    };
+    }
+}
 
+/// Persist the outcome of a request and build its response.
+fn finish(
+    store: &SharedStore,
+    id: Option<i64>,
+    op_name: &str,
+    rowid: Option<i64>,
+    started: Instant,
+    result: Result<Value, ApiError>,
+) -> Value {
     let (resp, ok, error_code) = match result {
         Ok(payload) => (api::ok_json(id, payload), true, None),
         Err(e) => {
@@ -296,7 +447,7 @@ fn process_message(text: &str, peer: &str, ctx: &Ctx) -> Value {
             rid,
             &now_iso(),
             ok,
-            &resp.to_string(),
+            &api::audit_response(&resp),
             error_code.as_deref(),
             duration,
         );
@@ -389,10 +540,153 @@ fn record_parse_failure(
     started: Instant,
 ) {
     let Ok(s) = store.lock() else { return };
-    if let Ok(rid) = s.insert_request(ts_received, peer, id, "invalid", params_json) {
+    if let Ok(rid) = s.insert_request(ts_received, peer, id, "invalid", params_json, None) {
         let duration = started.elapsed().as_millis() as i64;
         let resp = api::error_json(id, e).to_string();
         let _ = s.finish_request(rid, &now_iso(), false, &resp, Some(&e.code), duration);
         let _ = s.record_error(&now_iso(), "warn", "invalid", &e.message, Some(rid));
+    }
+}
+
+fn parse_role(role: &str) -> Result<Role, ApiError> {
+    Role::parse(role).ok_or_else(|| ApiError::bad_request("role must be admin or reader"))
+}
+
+fn is_last_admin(s: &Store, email: &str) -> Result<bool, ApiError> {
+    let user = s.user_by_email(email).map_err(ApiError::storage)?;
+    let count = s.admin_count().map_err(ApiError::storage)?;
+    Ok(user.is_some_and(|u| u.role == Role::Admin) && count <= 1)
+}
+
+/// Create a session for `user` and return its token, which exists only here and
+/// in the response: the database keeps its hash.
+fn issue_token(s: &Store, user: &store::User, label: &str, days: i64) -> Result<(String, String), ApiError> {
+    let token = auth::new_token().map_err(ApiError::storage)?;
+    let expires = store::utc_in_days(days);
+    s.create_session(&auth::token_hash(&token), user.id, label, &expires)
+        .map_err(ApiError::storage)?;
+    Ok((token, expires))
+}
+
+fn provider_error(message: String) -> ApiError {
+    ApiError::new("provider_error", message)
+}
+
+fn login_start(ctx: &Ctx, conn: &mut Conn, name: &str) -> Result<Value, ApiError> {
+    let provider = ctx
+        .providers
+        .iter()
+        .find(|p| p.name == name)
+        .cloned()
+        .ok_or_else(|| ApiError::new("not_configured", format!("sign-in with {name} is not configured")))?;
+    let code = provider.start().map_err(provider_error)?;
+    let now = Instant::now();
+    let interval = Duration::from_secs(code.interval);
+    conn.pending = Some(PendingLogin {
+        provider,
+        device_code: code.device_code,
+        expires: now + Duration::from_secs(code.expires_in),
+        interval,
+        next_poll: now + interval,
+    });
+    Ok(json!({
+        "login": {
+            "verification_url": code.verification_url,
+            "user_code": code.user_code,
+            "expires_in": code.expires_in,
+            "interval": code.interval,
+        }
+    }))
+}
+
+/// One step of the device flow. Polls the provider at most at the interval it
+/// asked for; a faster client just hears `pending` again.
+fn login_poll(ctx: &Ctx, conn: &mut Conn) -> Result<Value, ApiError> {
+    let mut p = conn.pending.take().ok_or_else(|| {
+        ApiError::bad_request("no sign-in in progress on this connection; call login_start")
+    })?;
+    let expired = || ApiError::new("login_expired", "the sign-in code expired; start again");
+    let now = Instant::now();
+    if now >= p.expires {
+        return Err(expired());
+    }
+    let pending = |p: &PendingLogin| json!({ "login": { "status": "pending", "interval": p.interval.as_secs() } });
+    if now < p.next_poll {
+        let resp = pending(&p);
+        conn.pending = Some(p);
+        return Ok(resp);
+    }
+    let outcome = match p.provider.poll(&p.device_code) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            conn.pending = Some(p);
+            return Err(provider_error(e));
+        }
+    };
+    match outcome {
+        auth::Poll::Pending { slow_down } => {
+            if slow_down {
+                p.interval += Duration::from_secs(5);
+            }
+            p.next_poll = Instant::now() + p.interval;
+            let resp = pending(&p);
+            conn.pending = Some(p);
+            Ok(resp)
+        }
+        auth::Poll::Denied => Err(ApiError::forbidden("sign-in was declined")),
+        auth::Poll::Expired => Err(expired()),
+        auth::Poll::Done(identity) => {
+            let s = ctx.store.lock().unwrap();
+            let user = auth::authorize(&s, &identity, &ctx.admin_emails).map_err(ApiError::forbidden)?;
+            let label = format!("{} sign-in", p.provider.name);
+            let (token, expires) = issue_token(&s, &user, &label, auth::USER_SESSION_DAYS)?;
+            Ok(json!({
+                "login": { "status": "done" },
+                "token": token,
+                "expires": expires,
+                "user": { "email": user.email, "role": user.role.as_str() },
+            }))
+        }
+    }
+}
+
+/// `voiceapi issue-token <email> <admin|reader> <label> [days]`: on the host,
+/// create the user if needed and print a token for it. The way in before any
+/// provider is configured, and for agents.
+fn issue_token_cli(db_path: &str, args: &[String]) -> i32 {
+    let usage = "usage: voiceapi issue-token <email> <admin|reader> <label> [days]";
+    let (Some(email), Some(role), Some(label)) = (args.first(), args.get(1), args.get(2)) else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let Some(role) = Role::parse(role) else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let days = match args.get(3).map(|d| d.parse::<u32>()) {
+        None => auth::DEFAULT_TOKEN_DAYS,
+        Some(Ok(d)) => d.clamp(1, auth::MAX_TOKEN_DAYS),
+        Some(Err(_)) => {
+            eprintln!("{usage}");
+            return 2;
+        }
+    };
+    let result = Store::open(db_path).and_then(|s| {
+        let user = match s.user_by_email(email)? {
+            Some(user) => user,
+            None => s.add_user(email, role)?,
+        };
+        issue_token(&s, &user, label, i64::from(days)).map_err(|e| e.message)
+    });
+    match result {
+        Ok((token, expires)) => {
+            println!("{token}");
+            eprintln!("expires {expires}");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
     }
 }

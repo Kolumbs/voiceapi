@@ -1,0 +1,72 @@
+# Deploy voiceapi to its service slot on the GSM host (see infra-orchestrator).
+#
+# Only plain `run:` steps, and deploys only from main, never from pull
+# requests: this runs on the device itself.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deploy/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, gsm-node]
+    env:
+      SLOT: /opt/voiceapi
+      RELEASE: /opt/voiceapi/releases/${{ github.sha }}-${{ github.run_id }}
+    steps:
+      - name: Check out
+        run: |
+          rm -rf src
+          git init --quiet src
+          git -C src fetch --quiet --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git -C src checkout --quiet FETCH_HEAD
+
+      - name: Build release
+        run: src/deploy/build "$RELEASE"
+
+      # Readable by the service through the slot's setgid group, by nobody else.
+      - name: Write sign-in settings
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.VOICEAPI_GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.VOICEAPI_GOOGLE_CLIENT_SECRET }}
+          ADMIN_EMAILS: ${{ secrets.VOICEAPI_ADMIN_EMAILS }}
+        run: |
+          umask 027
+          printf "VOICEAPI_GOOGLE_CLIENT_ID='%s'\nVOICEAPI_GOOGLE_CLIENT_SECRET='%s'\nVOICEAPI_ADMIN_EMAILS='%s'\n" \
+            "$GOOGLE_CLIENT_ID" "$GOOGLE_CLIENT_SECRET" "$ADMIN_EMAILS" > "$SLOT/env.new"
+          mv "$SLOT/env.new" "$SLOT/env"
+
+      - name: Switch and restart
+        run: |
+          ln -sfn "$RELEASE" "$SLOT/current.new"
+          mv -T "$SLOT/current.new" "$SLOT/current"
+          sudo -n /usr/bin/systemctl restart voiceapi
+
+      - name: Check it stays up
+        run: |
+          sleep 15
+          systemctl is-active --quiet voiceapi || { systemctl status voiceapi --no-pager; exit 1; }
+          restarts=$(systemctl show --property NRestarts --value voiceapi)
+          test "$restarts" = 0 || { echo "voiceapi restarted $restarts times"; systemctl status voiceapi --no-pager; exit 1; }
+
+      - name: Keep the last three releases
+        run: |
+          current=$(readlink -f "$SLOT/current")
+          ls -1dt "$SLOT"/releases/* | tail -n +4 | while read -r old; do
+            [ "$old" = "$current" ] || rm -rf "$old"
+          done

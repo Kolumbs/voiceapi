@@ -38,6 +38,22 @@ impl ApiError {
     pub fn already_connected() -> Self {
         Self::new("already_connected", "another client is already connected")
     }
+    pub fn unauthorized() -> Self {
+        Self::new("unauthorized", "sign in first: no valid session token")
+    }
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new("forbidden", message)
+    }
+}
+
+/// Who may call an operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    /// Anyone, without a session: liveness and signing in.
+    Public,
+    /// Any signed-in user.
+    Reader,
+    Admin,
 }
 
 /// Default and ceiling for `list_errors`, so a client cannot ask the service to
@@ -76,6 +92,30 @@ pub enum RequestBody {
         #[serde(default)]
         at_port: Option<String>,
     },
+    /// Start signing in through a provider's device flow.
+    LoginStart {
+        #[serde(default = "default_provider")]
+        provider: String,
+    },
+    /// Ask whether the sign-in started on this connection has completed.
+    LoginPoll,
+    Whoami,
+    Logout,
+    ListUsers,
+    AddUser { email: String, role: String },
+    SetRole { email: String, role: String },
+    RemoveUser { email: String },
+    /// A long-lived token for a user, for agents and scripts.
+    IssueToken {
+        email: String,
+        label: String,
+        #[serde(default)]
+        days: Option<u32>,
+    },
+}
+
+fn default_provider() -> String {
+    "google".to_string()
 }
 
 impl RequestBody {
@@ -91,6 +131,28 @@ impl RequestBody {
             RequestBody::SetConfig { .. } => "set_config",
             RequestBody::Reconnect => "reconnect",
             RequestBody::Check { .. } => "check",
+            RequestBody::LoginStart { .. } => "login_start",
+            RequestBody::LoginPoll => "login_poll",
+            RequestBody::Whoami => "whoami",
+            RequestBody::Logout => "logout",
+            RequestBody::ListUsers => "list_users",
+            RequestBody::AddUser { .. } => "add_user",
+            RequestBody::SetRole { .. } => "set_role",
+            RequestBody::RemoveUser { .. } => "remove_user",
+            RequestBody::IssueToken { .. } => "issue_token",
+        }
+    }
+
+    pub fn access(&self) -> Access {
+        match self {
+            RequestBody::Health | RequestBody::LoginStart { .. } | RequestBody::LoginPoll => {
+                Access::Public
+            }
+            RequestBody::ListSms
+            | RequestBody::ReadSms { .. }
+            | RequestBody::Whoami
+            | RequestBody::Logout => Access::Reader,
+            _ => Access::Admin,
         }
     }
 }
@@ -124,6 +186,16 @@ pub fn audit_params(body: &RequestBody, raw: &str) -> String {
     }
 }
 
+/// Audit-safe rendering of a response: a bearer token must never be written to
+/// the `requests` table either.
+pub fn audit_response(resp: &Value) -> String {
+    let mut v = resp.clone();
+    if let Some(token) = v.get_mut("token") {
+        *token = json!("<redacted>");
+    }
+    v.to_string()
+}
+
 /// Audit-safe rendering of text that failed to parse: if it mentions a PIN at all
 /// we cannot know its shape, so store nothing of it.
 pub fn audit_unparsed(raw: &str) -> String {
@@ -155,4 +227,41 @@ pub fn error_json(id: Option<i64>, e: &ApiError) -> Value {
         "ok": false,
         "error": { "code": e.code, "message": e.message },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> RequestBody {
+        parse_request(text).ok().expect("a valid request").1
+    }
+
+    #[test]
+    fn only_liveness_and_sign_in_are_public() {
+        assert_eq!(parse(r#"{"op":"health"}"#).access(), Access::Public);
+        assert_eq!(parse(r#"{"op":"login_start"}"#).access(), Access::Public);
+        assert_eq!(parse(r#"{"op":"login_poll"}"#).access(), Access::Public);
+        assert_eq!(parse(r#"{"op":"list_sms"}"#).access(), Access::Reader);
+        assert_eq!(parse(r#"{"op":"read_sms","index":1}"#).access(), Access::Reader);
+        assert_eq!(parse(r#"{"op":"delete_sms","index":1}"#).access(), Access::Admin);
+        assert_eq!(parse(r#"{"op":"set_config","pin":"1"}"#).access(), Access::Admin);
+        assert_eq!(parse(r#"{"op":"list_users"}"#).access(), Access::Admin);
+    }
+
+    #[test]
+    fn login_start_defaults_to_google() {
+        match parse(r#"{"op":"login_start"}"#) {
+            RequestBody::LoginStart { provider } => assert_eq!(provider, "google"),
+            _ => panic!("wrong op"),
+        }
+    }
+
+    #[test]
+    fn tokens_are_redacted_from_audited_responses() {
+        let resp = ok_json(Some(1), json!({ "token": "va_secret", "expires": "x" }));
+        let audited = audit_response(&resp);
+        assert!(!audited.contains("va_secret"));
+        assert!(audited.contains("<redacted>"));
+    }
 }
